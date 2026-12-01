@@ -1,6 +1,8 @@
 let nextMatchdayBl2 = "";
 let nextMatchdayDfb = "";
 const STPAULI_TEAM_ID = 98;
+const API_BASE = 'https://api.openligadb.de/';
+const API_TIMEOUT_MS = 10000;
 
 let upcomingMatchdaysCache = null;
 let upcomingMatchdaysCachePromise = null;
@@ -41,38 +43,97 @@ const STATUS_MESSAGES = {
 	}
 };
 
-async function callApi(url) {
+/* ---------- Validation / sanitizing helpers ---------- */
+
+function isObject(v) {
+	return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function asText(v) {
+	if (typeof v === 'string') return v;
+	if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+	return '';
+}
+
+function asInt(v) {
+	const n = Number(v);
+	return Number.isInteger(n) ? n : null;
+}
+
+// Only allow absolute https URLs for images coming from the API.
+function safeImageUrl(url) {
+	if (typeof url !== 'string' || url === '') return '';
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === 'https:' ? parsed.href : '';
+	} catch (e) {
+		return '';
+	}
+}
+
+function setImage(img, url) {
+	if (!img) return;
+	const safe = safeImageUrl(url);
+	if (safe) {
+		img.src = safe;
+	} else {
+		img.removeAttribute('src');
+	}
+}
+
+function isValidDate(value) {
+	return typeof value === 'string' && !Number.isNaN(new Date(value).getTime());
+}
+
+function isValidTeam(team) {
+	return isObject(team) && typeof team.shortName === 'string';
+}
+
+function isValidMatch(m) {
+	return isObject(m) &&
+		isValidTeam(m.team1) &&
+		isValidTeam(m.team2) &&
+		isObject(m.group) &&
+		isValidDate(m.matchDateTime);
+}
+
+function formatMatchday(data, options) {
+	return asText(data.group.groupName) + ' - ' + new Date(data.matchDateTime).toLocaleString('de-DE', options);
+}
+
+/* ---------- API ---------- */
+
+async function callApi(path) {
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 	let response;
 	try {
-		response = await fetch(url);
+		response = await fetch(API_BASE + path, { signal: controller.signal, credentials: 'omit' });
 	} catch (e) {
+		clearTimeout(timer);
 		return { status: 'error' };
 	}
 
-	if (response.status === 404) return { status: 'empty' };
-	if (!response.ok) return { status: 'error' };
-
-	let text;
 	try {
-		text = await response.text();
+		if (response.status === 404) return { status: 'empty' };
+		if (!response.ok) return { status: 'error' };
+
+		const text = await response.text();
+		if (text.trim() === '') return { status: 'empty' };
+
+		const json = JSON.parse(text);
+		if (json === null || json === undefined || (Array.isArray(json) && json.length === 0)) {
+			return { status: 'empty' };
+		}
+		return { status: 'ok', data: json };
 	} catch (e) {
 		return { status: 'error' };
+	} finally {
+		clearTimeout(timer);
 	}
-
-	if (text.trim() === '') return { status: 'empty' };
-
-	let json;
-	try {
-		json = JSON.parse(text);
-	} catch (e) {
-		return { status: 'error' };
-	}
-
-	if (json === null || json === undefined || (Array.isArray(json) && json.length === 0)) {
-		return { status: 'empty' };
-	}
-	return { status: 'ok', data: json };
 }
+
+/* ---------- Status display ---------- */
 
 function setGameStatus(league, type, status) {
 	const messages = STATUS_MESSAGES[league] && STATUS_MESSAGES[league][type];
@@ -108,115 +169,124 @@ function clearGameStatus(league, type) {
 	if (matchday) matchday.classList.remove('game-hidden', 'game-status-error', 'game-status-loading');
 }
 
+/* ---------- League entry points ---------- */
+
+function triggerLeague(result, league) {
+	if (result.status !== 'ok') {
+		setGameStatus(league, 'Next', result.status);
+		setGameStatus(league, 'Last', result.status);
+		return;
+	}
+	const first = Array.isArray(result.data) ? result.data[0] : null;
+	const leagueId = isObject(first) ? asInt(first.leagueId) : null;
+	if (leagueId === null) {
+		setGameStatus(league, 'Next', 'error');
+		setGameStatus(league, 'Last', 'error');
+		return;
+	}
+	callApi('getnextmatchbyleagueteam/' + leagueId + '/' + STPAULI_TEAM_ID).then(res => printNextGame(res, league));
+	callApi('getlastmatchbyleagueteam/' + leagueId + '/' + STPAULI_TEAM_ID).then(res => printLastGame(res, league));
+}
+
 function triggerDfbPokal(result) {
-	if (result.status === 'error') {
-		setGameStatus('dfb', 'Next', 'error');
-		setGameStatus('dfb', 'Last', 'error');
-		return;
-	}
-	if (result.status === 'empty') {
-		setGameStatus('dfb', 'Next', 'empty');
-		setGameStatus('dfb', 'Last', 'empty');
-		return;
-	}
-	dfbPokalId = result.data[0]['leagueId'];
-	callApi('https://api.openligadb.de/getnextmatchbyleagueteam/' + dfbPokalId + '/' + STPAULI_TEAM_ID).then(res => printNextGame(res, 'dfb'));
-	callApi('https://api.openligadb.de/getlastmatchbyleagueteam/' + dfbPokalId + '/' + STPAULI_TEAM_ID).then(res => printLastGame(res, 'dfb'));
+	triggerLeague(result, 'dfb');
 }
 
 function triggerBl2(result) {
-	if (result.status === 'error') {
-		setGameStatus('bl2', 'Next', 'error');
-		setGameStatus('bl2', 'Last', 'error');
-		return;
-	}
-	if (result.status === 'empty') {
-		setGameStatus('bl2', 'Next', 'empty');
-		setGameStatus('bl2', 'Last', 'empty');
-		return;
-	}
-	bl2Id = result.data[0]['leagueId'];
-	callApi('https://api.openligadb.de/getnextmatchbyleagueteam/' + bl2Id + '/' + STPAULI_TEAM_ID).then(res => printNextGame(res, 'bl2'));
-	callApi('https://api.openligadb.de/getlastmatchbyleagueteam/' + bl2Id + '/' + STPAULI_TEAM_ID).then(res => printLastGame(res, 'bl2'));
+	triggerLeague(result, 'bl2');
+}
+
+/* ---------- Rendering ---------- */
+
+function renderGameHeader(data, league, type) {
+	document.getElementById(league + type + 'GameMatchday').textContent = formatMatchday(data, {
+		weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+	});
+	document.getElementById(league + type + 'GameTeam1').textContent = data.team1.shortName;
+	document.getElementById(league + type + 'GameTeam2').textContent = data.team2.shortName;
+
+	const icon1 = document.getElementById(league + type + 'GameIconTeam1');
+	const icon2 = document.getElementById(league + type + 'GameIconTeam2');
+	setImage(icon1, data.team1.teamIconUrl);
+	setImage(icon2, data.team2.teamIconUrl);
+	icon1.setAttribute('class', 'img-icon-big');
+	icon2.setAttribute('class', 'img-icon-big');
 }
 
 function printNextGame(result, league) {
-	if (result.status === 'error') return setGameStatus(league, 'Next', 'error');
-	if (result.status === 'empty') return setGameStatus(league, 'Next', 'empty');
-
+	if (result.status !== 'ok') return setGameStatus(league, 'Next', result.status);
 	const data = result.data;
-	clearGameStatus(league, 'Next');
+	if (!isValidMatch(data)) return setGameStatus(league, 'Next', 'error');
 
-	let textNextGameMatchday = document.getElementById(league + 'NextGameMatchday');
-	let textNextGameTeam1 = document.getElementById(league + 'NextGameTeam1');
-	let textNextGameTeam2 = document.getElementById(league + 'NextGameTeam2');
+	try {
+		renderGameHeader(data, league, 'Next');
+		clearGameStatus(league, 'Next');
+	} catch (e) {
+		console.error(e);
+		return setGameStatus(league, 'Next', 'error');
+	}
 
-	let textNextGameIconTeam1 = document.getElementById(league + 'NextGameIconTeam1');
-	textNextGameIconTeam1.src = data['team1']['teamIconUrl'];
-	textNextGameIconTeam1.setAttribute("class", "img-icon-big");
-
-	let textNextGameIconTeam2 = document.getElementById(league + 'NextGameIconTeam2');
-	textNextGameIconTeam2.src = data['team2']['teamIconUrl'];
-	textNextGameIconTeam2.setAttribute("class", "img-icon-big");
-
-	textNextGameMatchday.innerHTML = data['group']['groupName'] + ' - ' + new Date(data['matchDateTime']).toLocaleString('de-DE', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-	textNextGameTeam1.innerHTML = data['team1']['shortName'];
-	textNextGameTeam2.innerHTML = data['team2']['shortName'];
-
-	if (league == "bl2") {
-		nextMatchdayBl2 = data['group']['groupOrderID'];
+	const matchday = asInt(data.group.groupOrderID);
+	if (league === 'bl2') {
+		nextMatchdayBl2 = matchday === null ? '' : matchday;
 	} else {
-		nextMatchdayDfb = data['group']['groupOrderID'];
+		nextMatchdayDfb = matchday === null ? '' : matchday;
 	}
 }
 
+// OpenLigaDB: resultTypeID 1 = Halbzeit, 2 = Endergebnis.
+function findResult(results, typeId, fallbackIndex) {
+	if (!Array.isArray(results)) return null;
+	const isScore = r => isObject(r) && asInt(r.pointsTeam1) !== null && asInt(r.pointsTeam2) !== null;
+	const byType = results.find(r => isObject(r) && r.resultTypeID === typeId);
+	if (byType) return isScore(byType) ? byType : null;
+	const hasTypes = results.some(r => isObject(r) && r.resultTypeID !== undefined);
+	const byIndex = hasTypes ? null : results[fallbackIndex];
+	return isScore(byIndex) ? byIndex : null;
+}
+
+function formatScore(data) {
+	if (data.matchIsFinished !== true) return 'Spielstand noch nicht verfügbar';
+	const final = findResult(data.matchResults, 2, 1);
+	if (!final) return 'Spielstand noch nicht verfügbar';
+	let text = final.pointsTeam1 + ' - ' + final.pointsTeam2;
+	const half = findResult(data.matchResults, 1, 0);
+	if (half) text += ' (' + half.pointsTeam1 + ' - ' + half.pointsTeam2 + ')';
+	return text;
+}
+
 function printLastGame(result, league) {
-	if (result.status === 'error') return setGameStatus(league, 'Last', 'error');
-	if (result.status === 'empty') return setGameStatus(league, 'Last', 'empty');
-
+	if (result.status !== 'ok') return setGameStatus(league, 'Last', result.status);
 	const data = result.data;
-	clearGameStatus(league, 'Last');
+	if (!isValidMatch(data)) return setGameStatus(league, 'Last', 'error');
 
-	let textLastGameMatchday = document.getElementById(league + 'LastGameMatchday');
-	let textLastGameTeam1 = document.getElementById(league + 'LastGameTeam1');
-	let textLastGameTeam2 = document.getElementById(league + 'LastGameTeam2');
-	let textLastGamePoints = document.getElementById(league + 'LastGamePoints');
-
-	let textLastGameIconTeam1 = document.getElementById(league + 'LastGameIconTeam1');
-	textLastGameIconTeam1.src = data['team1']['teamIconUrl'];
-	textLastGameIconTeam1.setAttribute("class", "img-icon-big");
-
-	let textLastGameIconTeam2 = document.getElementById(league + 'LastGameIconTeam2');
-	textLastGameIconTeam2.src = data['team2']['teamIconUrl'];
-	textLastGameIconTeam2.setAttribute("class", "img-icon-big");
-
-	textLastGameMatchday.innerHTML = data['group']['groupName'] + ' - ' + new Date(data['matchDateTime']).toLocaleString('de-DE', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-	textLastGameTeam1.innerHTML = data['team1']['shortName'];
-	textLastGameTeam2.innerHTML = data['team2']['shortName'];
-
-	if (data['matchIsFinished'] === true) {
-		textLastGamePoints.innerHTML = data['matchResults'][1]['pointsTeam1'] + ' - ' + data['matchResults'][1]['pointsTeam2'] + " (" + data['matchResults'][0]['pointsTeam1'] + " - " + data['matchResults'][0]['pointsTeam2'] + ")";
-	} else {
-		textLastGamePoints.innerHTML = 'Spielstand noch nicht verfügbar';
+	try {
+		renderGameHeader(data, league, 'Last');
+		document.getElementById(league + 'LastGamePoints').textContent = formatScore(data);
+		clearGameStatus(league, 'Last');
+	} catch (e) {
+		console.error(e);
+		setGameStatus(league, 'Last', 'error');
 	}
 }
 
 function printTable(result) {
 	let table = document.getElementById('leagueTable');
 
-	if (result.status === 'error' || result.status === 'empty') {
+	if (result.status !== 'ok' || !Array.isArray(result.data)) {
 		let row = table.insertRow(1);
 		let cell = row.insertCell(-1);
 		cell.colSpan = 7;
-		cell.textContent = result.status === 'error'
-			? 'Tabelle konnte nicht geladen werden'
-			: 'Tabelle noch nicht verfügbar';
+		cell.textContent = result.status === 'empty'
+			? 'Tabelle noch nicht verfügbar'
+			: 'Tabelle konnte nicht geladen werden';
 		return;
 	}
 
-	const data = result.data;
 	let helper = 1;
-	for (let key in data) {
+	for (const entry of result.data) {
+		if (!isObject(entry)) continue;
+
 		let newRow = table.insertRow(helper);
 		let newCellPosition = newRow.insertCell(-1);
 
@@ -237,31 +307,28 @@ function printTable(result) {
 		let newCellGoalDiff = newRow.insertCell(-1);
 		let newCellPoints = newRow.insertCell(-1);
 
-		let textPosition = document.createTextNode(helper);
 		let textLogo = document.createElement('img');
-		textLogo.src = data[key]['teamIconUrl'];
+		setImage(textLogo, entry.teamIconUrl);
 		textLogo.setAttribute("class", "img-icon");
-		let textTeam = document.createTextNode(data[key]['shortName']);
-		let textMatches = document.createTextNode(data[key]['matches']);
-		let textSUN = document.createTextNode(data[key]['won'] + "/" + data[key]['draw'] + "/" + data[key]['lost']);
-		let textGoalDiff = document.createTextNode(data[key]['goalDiff']);
-		let textPoints = document.createTextNode(data[key]['points']);
+		textLogo.alt = '';
 
-		if (data[key]['shortName'] === 'St. Pauli') {
+		if (entry.teamInfoId === STPAULI_TEAM_ID || entry.shortName === 'St. Pauli') {
 			newRow.classList.add('stpauli-highlight');
 		}
 
-		newCellPosition.appendChild(textPosition);
+		newCellPosition.textContent = helper;
 		newCellLogo.appendChild(textLogo);
-		newCellTeam.appendChild(textTeam);
-		newCellMatches.appendChild(textMatches);
-		newCellSUN.appendChild(textSUN);
-		newCellGoalDiff.appendChild(textGoalDiff);
-		newCellPoints.appendChild(textPoints);
+		newCellTeam.textContent = asText(entry.shortName);
+		newCellMatches.textContent = asText(entry.matches);
+		newCellSUN.textContent = asText(entry.won) + "/" + asText(entry.draw) + "/" + asText(entry.lost);
+		newCellGoalDiff.textContent = asText(entry.goalDiff);
+		newCellPoints.textContent = asText(entry.points);
 
 		helper++;
 	}
 }
+
+/* ---------- Upcoming matchdays ---------- */
 
 function isScheduled(matchdayData) {
 	const times = matchdayData.map(m => m.matchDateTime);
@@ -269,7 +336,11 @@ function isScheduled(matchdayData) {
 }
 
 function isFuture(dateStr) {
-	try { return new Date(dateStr) >= new Date(); } catch(e) { return false; }
+	return isValidDate(dateStr) && new Date(dateStr) >= new Date();
+}
+
+function isPauliTeam(team) {
+	return isObject(team) && team.teamId === STPAULI_TEAM_ID;
 }
 
 async function loadUpcomingMatchdays() {
@@ -278,46 +349,86 @@ async function loadUpcomingMatchdays() {
 
 	upcomingMatchdaysCachePromise = (async () => {
 		const season = getSeason();
-		const startMd = (nextMatchdayBl2 && !Number.isNaN(Number(nextMatchdayBl2)))
-			? Number(nextMatchdayBl2)
+		const startMd = (Number.isInteger(nextMatchdayBl2) && nextMatchdayBl2 >= 1 && nextMatchdayBl2 <= 34)
+			? nextMatchdayBl2
 			: 1;
 
 		const result = [];
+		let hadError = false;
 		for (let md = startMd; md <= 34; md++) {
-			try {
-				const res = await callApi(`https://api.openligadb.de/getmatchdata/bl2/${season}/${md}`);
-				if (res.status !== 'ok' || !Array.isArray(res.data) || res.data.length === 0) break;
-				const data = res.data;
+			const res = await callApi('getmatchdata/bl2/' + season + '/' + md);
+			if (res.status === 'error') { hadError = true; break; }
+			if (res.status !== 'ok' || !Array.isArray(res.data) || res.data.length === 0) break;
+			const data = res.data.filter(isValidMatch);
 
-				if (!isScheduled(data)) break;
+			if (!data.length || !isScheduled(data)) break;
 
-				const pauliGames = data.filter(m =>
-					(m.team1 && m.team1.teamId === STPAULI_TEAM_ID) ||
-					(m.team2 && m.team2.teamId === STPAULI_TEAM_ID)
-				);
-				if (!pauliGames.length) continue;
-
-				const futureGames = pauliGames.filter(g => isFuture(g.matchDateTime));
-				if (futureGames.length) {
-					result.push({ matchday: md, games: futureGames });
-				}
-			} catch (e) {
-				console.warn('Fehler beim Laden von Spieltag', md, e);
+			const futureGames = data.filter(m =>
+				(isPauliTeam(m.team1) || isPauliTeam(m.team2)) && isFuture(m.matchDateTime)
+			);
+			if (futureGames.length) {
+				result.push({ matchday: md, games: futureGames });
 			}
 		}
 
-		upcomingMatchdaysCache = result;
-		return result;
+		// Only cache complete, successful results so a later click can retry.
+		if (!hadError && result.length) upcomingMatchdaysCache = result;
+		return { matchdays: result, error: hadError };
 	})();
 
-	return upcomingMatchdaysCachePromise;
+	try {
+		return await upcomingMatchdaysCachePromise;
+	} finally {
+		upcomingMatchdaysCachePromise = null;
+	}
+}
+
+async function getUpcomingMatchdays() {
+	const res = await loadUpcomingMatchdays();
+	return Array.isArray(res) ? { matchdays: res, error: false } : res;
+}
+
+/* ---------- ICS export ---------- */
+
+// RFC 5545, 3.3.11: escape TEXT values and strip line breaks to prevent property injection.
+function escapeIcsText(value) {
+	return asText(value)
+		.replace(/[\r\n]+/g, ' ')
+		.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+		.replace(/\\/g, '\\\\')
+		.replace(/;/g, '\\;')
+		.replace(/,/g, '\\,');
+}
+
+function pad2(n) {
+	return String(n).padStart(2, '0');
+}
+
+// OpenLigaDB matchDateTime is German wall-clock time without offset, e.g. 2025-08-02T13:00:00.
+// Returns start/end as YYYYMMDDTHHMMSS (TZID=Europe/Berlin), end = start + 2h.
+function icsTimes(dateStr) {
+	const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(typeof dateStr === 'string' ? dateStr : '');
+	if (!m) return null;
+	const start = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)));
+	const end = new Date(start.getTime() + 2 * 60 * 60 * 1000);
+	const fmt = d => d.getUTCFullYear() + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate()) +
+		'T' + pad2(d.getUTCHours()) + pad2(d.getUTCMinutes()) + pad2(d.getUTCSeconds());
+	return { start: fmt(start), end: fmt(end) };
 }
 
 async function triggerIcs(league) {
 	if (league !== 'bl2') return;
-	const matchdays = await loadUpcomingMatchdays();
-	if (!matchdays.length) return;
-	generateIcs(matchdays);
+	try {
+		const { matchdays, error } = await getUpcomingMatchdays();
+		if (!matchdays.length) {
+			alert(error ? 'Spieltage konnten nicht geladen werden.' : 'Keine kommenden Spiele gefunden.');
+			return;
+		}
+		generateIcs(matchdays);
+	} catch (e) {
+		console.error(e);
+		alert('ICS-Export fehlgeschlagen.');
+	}
 }
 
 function generateIcs(matchdays) {
@@ -325,30 +436,33 @@ function generateIcs(matchdays) {
 	const allGames = matchdays.flatMap(item => item.games);
 
 	allGames.forEach((g, index) => {
+		const times = icsTimes(g.matchDateTime);
+		if (!times) return;
+
 		const isLast = index === allGames.length - 1;
 		let title = g.team1.shortName + ' - ' + g.team2.shortName;
 		if (isLast) title = 'Letzter Termin! ' + title;
 
-		const startDate = g.matchDateTime;
-		const stringToDate = new Date(startDate);
-		const endDateObj = new Date(stringToDate.getTime() + 2 * 60 * 60 * 1000);
-
-		const year = endDateObj.toLocaleString("default", { year: "numeric" });
-		const month = endDateObj.toLocaleString("default", { month: "2-digit" });
-		const day = endDateObj.toLocaleString("default", { day: "2-digit" });
-		const hour = endDateObj.toLocaleString("default", { hour: "2-digit" });
-		const minute = endDateObj.toLocaleString("default", { minute: "numeric" });
-		const endDateStr = year + "-" + month + "-" + day + "T" + hour + ":" + minute;
-
-		const startFmt = startDate.replaceAll("-", "").replaceAll(":", "");
-		const endFmt = endDateStr.replaceAll(":0", ":00:00").replaceAll(":30", ":30:00").replaceAll("-", "").replaceAll(":", "");
-
-		icsTemplateBody += icsTemplateEvent1 + startFmt + "\n" + icsTemplateEvent2 + endFmt + "\n" + icsTemplateEvent3 + title + "\n" + icsTemplateEvent4 + "\n";
+		icsTemplateBody += icsTemplateEvent1 + times.start + "\n" + icsTemplateEvent2 + times.end + "\n" + icsTemplateEvent3 + escapeIcsText(title) + "\n" + icsTemplateEvent4 + "\n";
 	});
 
-	const blob = new Blob([icsTemplateHeader + icsTemplateBody + icsTemplateFooter + "\n"], { type: "text/plain;charset=utf-8" });
-	saveAs(blob, 'bl2.ics');
+	const blob = new Blob([icsTemplateHeader + icsTemplateBody + icsTemplateFooter + "\n"], { type: "text/calendar;charset=utf-8" });
+	downloadBlob(blob, 'bl2.ics');
 }
+
+function downloadBlob(blob, filename) {
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement('a');
+	a.href = url;
+	a.download = filename;
+	a.rel = 'noopener';
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ---------- Modal ---------- */
 
 function openNextMatchdaysModal() {
 	const modal = document.getElementById('nextMatchdaysModal');
@@ -363,43 +477,84 @@ function closeNextMatchdaysModal() {
 	modal.classList.add('hidden');
 }
 
+function setModalMessage(container, text) {
+	const p = document.createElement('p');
+	p.textContent = text;
+	container.replaceChildren(p);
+}
+
+function renderGameItem(g) {
+	const isHome = isPauliTeam(g.team1);
+	const oppTeam = (isHome ? g.team2 : g.team1) || {};
+	const opp = asText(oppTeam.teamName) || 'Gegner';
+	const when = new Date(g.matchDateTime).toLocaleString('de-DE', {
+		weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+	});
+
+	const div = document.createElement('div');
+	div.className = 'games';
+
+	const logoUrl = safeImageUrl(oppTeam.teamIconUrl);
+	if (logoUrl) {
+		const img = document.createElement('img');
+		img.className = 'team-logo';
+		img.src = logoUrl;
+		img.alt = opp + ' Logo';
+		div.appendChild(img);
+	}
+	div.appendChild(document.createTextNode(opp + ' (' + (isHome ? 'H' : 'A') + ') – ' + when));
+	return div;
+}
+
 async function loadAndRenderPauliUpcomingMatchdays() {
 	const container = document.getElementById('nextMatchdaysList');
 	if (!container) return;
-	container.innerHTML = '<p>Lade Spieltage…</p>';
+	setModalMessage(container, 'Lade Spieltage…');
 	try {
-		const matchdays = await loadUpcomingMatchdays();
+		const { matchdays, error } = await getUpcomingMatchdays();
 		if (!matchdays.length) {
-			container.innerHTML = '<p>Keine kommenden St. Pauli-Spieltage gefunden.</p>';
+			setModalMessage(container, error ? 'Fehler beim Laden.' : 'Keine kommenden St. Pauli-Spieltage gefunden.');
 			return;
 		}
-		container.innerHTML = matchdays.map(item => {
-			const label = 'Spieltag ' + item.matchday;
-			const games = item.games.map(g => {
-				const isHome = g.team1 && g.team1.teamId === STPAULI_TEAM_ID;
-				const oppTeam = isHome ? (g.team2 || {}) : (g.team1 || {});
-				const opp = oppTeam.teamName || 'Gegner';
-				const oppLogo = oppTeam.teamIconUrl || '';
-				const when = g.matchDateTime ? new Date(g.matchDateTime).toLocaleString('de-DE', {
-					weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
-				}) : '';
-				const ha = isHome ? 'H' : 'A';
-				const logoImg = oppLogo ? '<img class="team-logo" src="' + oppLogo + '" alt="' + opp + ' Logo">' : '';
-				return '<div class="games">' + logoImg + opp + ' (' + ha + ') – ' + when + '</div>';
-			}).join('');
-			return '<div class="matchday-item"><span class="label">' + label + '</span>' + games + '</div>';
-		}).join('');
+		const items = matchdays.map(item => {
+			const wrapper = document.createElement('div');
+			wrapper.className = 'matchday-item';
+			const label = document.createElement('span');
+			label.className = 'label';
+			label.textContent = 'Spieltag ' + item.matchday;
+			wrapper.appendChild(label);
+			item.games.forEach(g => wrapper.appendChild(renderGameItem(g)));
+			return wrapper;
+		});
+		container.replaceChildren(...items);
 	} catch (e) {
-		container.innerHTML = '<p>Fehler beim Laden.</p>';
+		setModalMessage(container, 'Fehler beim Laden.');
 		console.error(e);
 	}
 }
+
+/* ---------- Init ---------- */
+
+function bindEvents() {
+	const icsLink = document.getElementById('linkIcsExport');
+	if (icsLink) icsLink.addEventListener('click', e => { e.preventDefault(); triggerIcs('bl2'); });
+
+	const mdLink = document.getElementById('linkNextMatchdays');
+	if (mdLink) mdLink.addEventListener('click', e => { e.preventDefault(); openNextMatchdaysModal(); });
+
+	document.querySelectorAll('[data-close-modal]').forEach(el =>
+		el.addEventListener('click', closeNextMatchdaysModal)
+	);
+	document.addEventListener('keydown', e => { if (e.key === 'Escape') closeNextMatchdaysModal(); });
+}
+
+bindEvents();
 
 setGameStatus('bl2', 'Next', 'loading');
 setGameStatus('bl2', 'Last', 'loading');
 setGameStatus('dfb', 'Next', 'loading');
 setGameStatus('dfb', 'Last', 'loading');
 
-callApi('https://api.openligadb.de/getbltable/bl2/' + getSeason()).then(result => printTable(result));
-callApi('https://api.openligadb.de/getmatchdata/dfb/').then(result => triggerDfbPokal(result));
-callApi('https://api.openligadb.de/getmatchdata/bl2').then(result => triggerBl2(result));
+callApi('getbltable/bl2/' + getSeason()).then(printTable);
+callApi('getmatchdata/dfb/').then(triggerDfbPokal);
+callApi('getmatchdata/bl2').then(triggerBl2);
